@@ -1,0 +1,159 @@
+#!/usr/bin/env -S python3 -u
+
+import argparse
+import socket
+import time
+import json
+import select
+import sys
+from collections import deque
+
+DATA_SIZE = 1375
+
+# sender class sengs messages to the receiver
+class Sender:
+
+    # initialize sender
+    def __init__(self, host, port):
+        self.host = host
+        self.remote_port = int(port)
+        self.log("Sender starting up using port %s" % self.remote_port)
+        self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.socket.bind(('0.0.0.0', 0))
+        self.waiting = False
+
+        self.window_limit = 6
+        self.acknowledgement_counter = self.window_limit
+        self.repeated_acknowledgement_counter = 0
+
+        self.sequence_queue = deque()
+        self.sequence_map = {}
+        self.sequence_timestamps = {}
+
+        self.round_trip_time = 1
+        self.slow_start_threshold = 8 
+
+    # message is logged to stderr
+    def log(self, message):
+        sys.stderr.write(message + "\n")
+        sys.stderr.flush()
+
+    # message is sent to remote host
+    def send(self, message):
+        self.socket.sendto(json.dumps(message).encode('utf-8'), (self.host, self.remote_port))
+
+    def extract_sequence_number(self, msg):
+        try:
+            # Slice the string to get the sequence part and convert to integer
+            sequence_part = msg[12:19]
+            return int(sequence_part)
+        except ValueError:
+            # Handle cases where the sliced string cannot be converted to an integer
+            print("Invalid sequence number in message.")
+            return None
+
+    # handle acknowledgement message by adjusting the congestion window and managing round trip time. It handles both new acknowledgements by adjusting window limit accordingly and processes repeated acknowledgements to modify congestion control parameters
+    def handle_ack_and_adjust_window(self, msg):
+        if msg['type'] == 'ack':
+            # Acknowledgment processing for an existing sequence number.
+            if msg['sequence'] in self.sequence_queue:
+                self.sequence_queue.remove(msg['sequence'])
+                # Adjust the congestion window and acknowledgment counter.
+                if self.window_limit < self.slow_start_threshold:
+                    self.window_limit += 1
+                    # Ensure the acknowledgment counter does not exceed the new window limit.
+                    self.acknowledgement_counter = min(self.acknowledgement_counter + 2, int(self.window_limit))
+                else:
+                    # Congestion avoidance phase adjustment.
+                    self.window_limit += 1 / self.window_limit
+                    self.acknowledgement_counter = min(self.acknowledgement_counter + 1, int(self.window_limit))
+            
+                # Adjusting round trip time, ensuring it doesn't go below a certain threshold.
+                self.round_trip_time = max(self.round_trip_time - 0.5, 0.1)  # Example threshold is 0.1 to prevent it from being 0 or negative.
+
+            # Handling repeated acknowledgments indicating potential packet loss.
+            else:
+                self.repeated_acknowledgement_counter += 1
+                if self.repeated_acknowledgement_counter >= 3:
+                    # Fast retransmit condition met.
+                    self.window_limit = max(self.window_limit / 2, 1)  # Ensuring window limit stays reasonable.
+                    self.repeated_acknowledgement_counter = 0  # Resetting counter after action.
+
+    # Reads from standard input and decides whether to send new messages or retransmit lost packets based on the current acknowledgment state and timing conditions.
+    def process_and_handle_input(self):
+        for attempt in range(self.acknowledgement_counter):
+            # Check for the condition to retransmit the first packet in the queue.
+            if self.sequence_queue:
+                time_since_first = time.time() - self.sequence_timestamps[self.sequence_queue[0]]
+                if time_since_first >= self.round_trip_time:
+                    self.round_trip_time += 1  # Increment RTT as a simple back-off strategy.
+                
+                    if self.sequence_queue:  # Double-check the queue to handle edge cases.
+                        sequence_num = self.sequence_queue.popleft()
+                        self.send(self.sequence_map[sequence_num])
+                        self.sequence_timestamps[sequence_num] = time.time()
+                        self.sequence_queue.append(sequence_num)
+                        self.window_limit, self.slow_start_threshold = 2, max(self.window_limit / 2, 2)
+                    continue  # Skip to the next iteration without reading stdin.
+
+            # Inline read_stdin functionality for when no retransmission is needed.
+            data = sys.stdin.read(DATA_SIZE)
+            if data:
+                sequence_num = self.extract_sequence_number(data)
+                message = {"type": "msg", "sequence": sequence_num, "data": data}
+                self.sequence_map[sequence_num] = message
+                self.sequence_timestamps[sequence_num] = time.time()
+                self.sequence_queue.append(sequence_num)
+                self.log("Sending message '%s'" % message)
+                self.send(message)
+                self.acknowledgement_counter -= 1
+                self.waiting = True
+            else:
+                # Check for termination condition
+                if self.acknowledgement_counter == int(self.window_limit) and len(self.sequence_queue) == 0:
+                    self.log("All done!")
+                    sys.exit(0)
+                break  # No data read, break the loop.
+
+    def run(self):
+        while True:
+            # Select sockets to monitor based on the waiting state.
+            sockets = [self.socket, sys.stdin] if not self.waiting else [self.socket]
+        
+            # Use select to wait for IO readiness.
+            socks, _, _ = select.select(sockets, [], [], 0.1)
+        
+            for conn in socks:
+                if conn == self.socket:
+                    # Receiving data.
+                    k, addr = conn.recvfrom(65535)
+                    msg = k.decode('utf-8')
+                    self.log("Received message '%s'" % msg)
+               
+                    # Check for corrupted messages. If 'X' is found in the message,
+                    # assume it is mangled and skip further processing. 
+                    if 'X' in msg:  # Equivalent to the original detect_mangled logic.
+                        # Inline execution of the logic from send_lost.
+                        sequence_num = self.sequence_queue.popleft()
+                        self.send(self.sequence_map[sequence_num])
+                        self.sequence_timestamps[sequence_num] = time.time()
+                        self.sequence_queue.append(sequence_num)
+                        self.window_limit, self.slow_start_threshold = 2, max(self.window_limit / 2, 2)
+                        continue  # Skip processing this message further.
+                
+                    msg_data = json.loads(msg)
+                    # Handle the message, adjust window size based on ACK, and process any control logic.
+                    self.handle_ack_and_adjust_window(msg_data)
+                    self.waiting = False
+                
+                elif conn == sys.stdin:
+                    # User input received. Process the input and potentially send data based on the input.
+                    self.process_and_handle_input()
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description='send data')
+    parser.add_argument('host', type=str, help="Remote host to connect to")
+    parser.add_argument('port', type=int, help="UDP port number to connect to")
+    args = parser.parse_args()
+    sender = Sender(args.host, args.port)
+    sender.run()

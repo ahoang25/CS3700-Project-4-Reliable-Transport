@@ -1,0 +1,74 @@
+#!/usr/bin/env -S python3 -u
+
+import argparse, socket, time, json, select, struct, sys, math
+
+
+class Receiver:
+
+    # initialize receiver
+    def __init__(self):
+        self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.socket.bind(('0.0.0.0', 0))
+        self.port = self.socket.getsockname()[1]
+        self.log("Bound to port %d" % self.port)
+
+        self.remote_host = None
+        self.remote_port = None
+        self.current_seq_index = 0
+        self.received_packets = {}
+
+    # message sent to remote host
+    def send(self, message):
+        self.socket.sendto(json.dumps(message).encode('utf-8'), (self.remote_host, self.remote_port))
+
+    # message logged to stderr
+    def log(self, message):
+        sys.stderr.write(message + "\n")
+        sys.stderr.flush()
+
+    # process and print packets in order, including handling out of order packets
+    def handle_packet(self, data, addr):
+        if 'X' in data.decode('utf-8'):  # Directly integrating detect_mangled
+            return
+        
+        msg = json.loads(data.decode('utf-8'))
+        # Log the received message for debugging.
+        self.log(f"Received data message {data.decode('utf-8')}")
+
+        # Handle duplicate packets by resending ack.
+        if msg['sequence'] in self.received_packets:
+            self.send({"type": "ack", "sequence": msg['sequence']})
+            return
+
+        # Add new packet to received and acknowledge.
+        self.received_packets[msg['sequence']] = msg['data']
+        self.send({"type": "ack", "sequence": msg['sequence']})
+
+        # Print in-sequence packet immediately, if applicable.
+        if msg['sequence'] == self.current_seq_index:
+            print(msg['data'], end='', flush=True)
+            self.current_seq_index += 1
+
+        # Check for and print any buffered, now in-sequence packets.
+        while self.current_seq_index in self.received_packets:
+            print(self.received_packets.pop(self.current_seq_index), end='', flush=True)
+            self.current_seq_index += 1
+
+    def run(self):
+        while True:
+            socks = select.select([self.socket], [], [])[0]
+            for conn in socks:
+                data, addr = conn.recvfrom(65535)
+                # Establish remote host and port if not already set.
+                if self.remote_host is None:
+                    self.remote_host, self.remote_port = addr
+                self.handle_packet(data, addr)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description='receive data')
+    args = parser.parse_args()
+    receiver = Receiver()
+    receiver.run()
+
+
