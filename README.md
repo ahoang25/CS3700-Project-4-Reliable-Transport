@@ -1,6 +1,11 @@
-# Andrew Hoang 
-
 # Project 4: Reliable Transport Protocol
+
+Contributor: Andrew Hoang
+
+Date: March 14, 2024
+
+## Description
+This project implements a reliable transport protocol, providing ordered, loss-free data delivery over an unreliable network using acknowledgments, retransmissions, and basic congestion control.
 
 ## High Level Approach
 - The sender (3700send) and receiver (3700recv) work together to provide a reliable datagram service over an unreliable network. The sender reads data from STDIN, constructs packets with appropriate headers (including sequence numbers and checksums), and sends them to the receiver. The receiver processes incoming packets, sends acknowledgments back to the sender, and ensures that the data is printed in the correct order.
